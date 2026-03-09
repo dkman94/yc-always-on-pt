@@ -10,6 +10,10 @@ import SwiftUI
 struct HomePageView: View {
     
     @ObservedObject var viewModel: HomePageViewModel = HomePageViewModel()
+    @State private var isSharing: Bool = false
+    @State private var shareURL: URL? = nil
+    @State private var showExportAlert: Bool = false
+    @State private var exportMessage: String = ""
     var body: some View {
         VStack(spacing: 16) {
             Text("EMG Trainer")
@@ -68,6 +72,53 @@ struct HomePageView: View {
                             viewModel.disconnect()
                         }
                     }
+
+                    // Export buttons
+                    HStack(spacing: 12) {
+                        Button("Export Now") {
+                            Task {
+                                await viewModel.exportCurrentRecordingToJSON()
+                                await MainActor.run {
+                                    if let url = viewModel.lastExportURL {
+                                        exportMessage = "Exported to: \(url.lastPathComponent)"
+                                        shareURL = url
+                                        showExportAlert = true
+                                    } else if let err = viewModel.lastExportError {
+                                        exportMessage = "Export failed: \(err)"
+                                        showExportAlert = true
+                                    } else {
+                                        exportMessage = "Export finished"
+                                        showExportAlert = true
+                                    }
+                                }
+                            }
+                        }
+
+                        Button("Export & Share") {
+                            Task {
+                                await viewModel.exportCurrentRecordingToJSON()
+                                await MainActor.run {
+                                    if let url = viewModel.lastExportURL {
+                                        shareURL = url
+                                        isSharing = true
+                                    } else if let err = viewModel.lastExportError {
+                                        exportMessage = "Export failed: \(err)"
+                                        showExportAlert = true
+                                    } else {
+                                        exportMessage = "Export failed: unknown error"
+                                        showExportAlert = true
+                                    }
+                                }
+                            }
+                        }
+                        .sheet(isPresented: $isSharing, onDismiss: { shareURL = nil }) {
+                            if let url = shareURL {
+                                ActivityView(activityItems: [url])
+                            } else {
+                                Text("No file to share")
+                            }
+                        }
+                    }
                 }
                 .padding()
                 .background(Color(UIColor.secondarySystemBackground))
@@ -102,7 +153,7 @@ struct HomePageView: View {
                 if !viewModel.discoveredPeripheralNames.isEmpty {
                     Text("Discovered Devices:")
                         .font(.headline)
-                    List(Array(zip(viewModel.discoveredPeripheralNames.indices, viewModel.discoveredPeripheralNames)), id: \ .0) { index, name in
+                    List(Array(zip(viewModel.discoveredPeripheralNames.indices, viewModel.discoveredPeripheralNames)), id: \.0) { index, name in
                         HStack {
                             Text(name)
                             Spacer()
@@ -192,6 +243,24 @@ struct HomePageView: View {
             // Optionally start scanning automatically
             viewModel.bindAndInitializeBluetoothManager()
         }
+        .alert(isPresented: $showExportAlert) {
+            Alert(title: Text("Export"), message: Text(exportMessage), dismissButton: .default(Text("OK")))
+        }
+    }
+}
+
+// ActivityView wrapper to use UIActivityViewController in SwiftUI
+struct ActivityView: UIViewControllerRepresentable {
+    let activityItems: [Any]
+    let applicationActivities: [UIActivity]? = nil
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let vc = UIActivityViewController(activityItems: activityItems, applicationActivities: applicationActivities)
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {
+        // no-op
     }
 }
 

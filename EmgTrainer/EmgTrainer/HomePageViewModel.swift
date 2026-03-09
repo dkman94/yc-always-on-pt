@@ -67,6 +67,15 @@ struct MuscleActivation: Codable {
     let message: String
 }
 
+// Recording export model
+struct RecordingExport: Codable {
+    let recordedAt: TimeInterval
+    let duration: TimeInterval
+    let emgSignal: [Double]
+    let samplingRate: Int
+    let imuSamples: [IMUSample]
+}
+
 class HomePageViewModel: ObservableObject {
     // Published UI state
     @Published var cbManagerIsInitialized: Bool = false
@@ -96,6 +105,12 @@ class HomePageViewModel: ObservableObject {
     // periodic analysis configuration
     @Published var analysisInterval: TimeInterval = 5.0
     @Published var samplingRate: Int = 10
+
+    // Recording/export configuration
+    @Published var recordingDuration: TimeInterval = 20.0 // default used if start time unavailable
+    @Published var recordingStartTime: TimeInterval? = nil
+    @Published var lastExportURL: URL? = nil
+    @Published var lastExportError: String? = nil
 
     private var cancellables = Set<AnyCancellable>()
     private var analysisTimerCancellable: AnyCancellable? = nil
@@ -191,11 +206,12 @@ class HomePageViewModel: ObservableObject {
         bt.disconnect()
     }
 
-    func startTraining() {
+    func startTraining(recording: Bool = true) {
         guard connectedPeripheral != nil else { return }
         startCollecting()
         analysisTimerCancellable?.cancel()
 
+        // schedule periodic analysis as before
         analysisTimerCancellable = Timer.publish(every: analysisInterval, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
@@ -214,6 +230,8 @@ class HomePageViewModel: ObservableObject {
                     }
                 }
             }
+
+        // NOTE: removed automatic one-shot export scheduling so recording can be indefinite.
     }
 
     func stopTraining() {
@@ -253,6 +271,7 @@ class HomePageViewModel: ObservableObject {
             self.emgBuffer.removeAll(keepingCapacity: true)
             self.imuBuffer.removeAll(keepingCapacity: true)
             self.isCollecting = true
+            self.recordingStartTime = Date().timeIntervalSince1970
             self.startDeviceMotionUpdates()
         }
     }
@@ -261,6 +280,7 @@ class HomePageViewModel: ObservableObject {
         DispatchQueue.main.async {
             self.isCollecting = false
             self.stopDeviceMotionUpdates()
+            // keep recordingStartTime until export; clearing would lose start metadata
         }
     }
 
@@ -324,6 +344,65 @@ class HomePageViewModel: ObservableObject {
             await MainActor.run {
                 self.analysisResponse = nil
                 self.analysisError = error.localizedDescription
+            }
+        }
+    }
+
+    // Export current recording buffers to a JSON file in Documents
+    func exportCurrentRecordingToJSON(fileNamePrefix: String = "emg_recording") async {
+        // snapshot buffers on main actor
+        let emgSnapshot = await MainActor.run { self.emgBuffer }
+        let imuSnapshot = await MainActor.run { self.imuBuffer }
+
+        // compute duration based on recordingStartTime if available, otherwise fallback
+        let now = Date().timeIntervalSince1970
+        let durationComputed: TimeInterval
+        let startOpt = await MainActor.run { self.recordingStartTime }
+        if let start = startOpt {
+            durationComputed = max(0, now - start)
+        } else if !emgSnapshot.isEmpty && samplingRate > 0 {
+            durationComputed = Double(emgSnapshot.count) / Double(samplingRate)
+        } else {
+            durationComputed = recordingDuration
+        }
+
+        guard !emgSnapshot.isEmpty || !imuSnapshot.isEmpty else {
+            await MainActor.run {
+                self.lastExportError = "No data to export"
+            }
+            return
+        }
+
+        let export = RecordingExport(recordedAt: Date().timeIntervalSince1970,
+                                     duration: durationComputed,
+                                     emgSignal: emgSnapshot,
+                                     samplingRate: samplingRate,
+                                     imuSamples: imuSnapshot)
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted]
+            let data = try encoder.encode(export)
+
+            let fm = FileManager.default
+            let docs = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            let timestamp = Int(Date().timeIntervalSince1970)
+            let fileURL = docs.appendingPathComponent("\(fileNamePrefix)_\(timestamp).json")
+
+            try data.write(to: fileURL, options: .atomic)
+
+            await MainActor.run {
+                self.lastExportURL = fileURL
+                self.lastExportError = nil
+                // Optionally clear buffers after export
+                self.emgBuffer.removeAll(keepingCapacity: true)
+                self.imuBuffer.removeAll(keepingCapacity: true)
+                // reset recording start time
+                self.recordingStartTime = nil
+            }
+        } catch {
+            await MainActor.run {
+                self.lastExportError = error.localizedDescription
+                self.lastExportURL = nil
             }
         }
     }

@@ -217,6 +217,7 @@ final class BluetoothManager: NSObject, ObservableObject, CBCentralManagerDelega
         if characteristic.uuid == analogCharUUID {
             if let raw = parseUInt16(from: data) {
                 // Range 0 - 1000 per spec. Clamp and publish.
+                print(data)
                 let clamped = min(1000, Int(raw))
                 DispatchQueue.main.async {
                     self.emgLevel = clamped
